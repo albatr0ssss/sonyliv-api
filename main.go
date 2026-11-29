@@ -1,94 +1,193 @@
 package main
 
 import (
-	"encoding/json"; "fmt"; "net/http"; "net/url"; "os"; "regexp"; "strings"; "sync"; "resty.dev/v3"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/go-resty/resty/v2"
 )
 
-func extItm(d interface{}) []map[string]interface{} {
-	var res []map[string]interface{}
-	switch v := d.(type) {
-	case []interface{}:
-		for _, i := range v { res = append(res, extItm(i)...) }
-	case map[string]interface{}:
-		if _, ok1 := v["metadata"]; ok1 { if _, ok2 := v["id"]; ok2 { res = append(res, v) } }
-		for k, val := range v {
-			if k == "containers" || k == "assets" || k == "episodes" || k == "items" { res = append(res, extItm(val)...) }
-		}
-	}
-	return res
+const (
+	sourceURL   = "http://103.151.60.162:2122/watch/list"
+	streamBase  = "http://103.151.60.162:2122/play"
+	deviceParam = "web-8y3u6q2c"
+	cacheTTL    = 1 * time.Hour
+)
+
+// Channel represents each channel object in the source JSON
+type Channel struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Group  string `json:"group"`
+	Logo   string `json:"logo"`
+	Online bool   `json:"online"`
 }
 
-func playH(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Access-Control-Allow-Origin", "*"); if r.Method == "OPTIONS" { return }
-	id, isL := r.URL.Query().Get("id"), r.URL.Query().Get("isLive")
-	tURL := "https://playcipher.bioscopelive.com/v1/manifest?providers_content_id=" + id + "&provider=sonyliv"
-	if isL != "true" { tURL += "&scheme=widevine" }
-	resp, err := resty.New().R().SetHeader("User-Agent", "Mozilla/5.0").Get(tURL)
-	if err != nil { http.Error(w, `{"error": "Failed"}`, 500); return }
-	j := string(resp.Bytes())
-	if m := regexp.MustCompile(`"url"\s*:\s*"([^"]+)"`).FindStringSubmatch(j); len(m) > 1 {
-		u, _ := url.Parse(strings.ReplaceAll(m[1], `\u0026`, "&"))
-		if hdnea := u.Query().Get("hdnea"); hdnea != "" { u.RawQuery = "hdnea=" + hdnea } else { u.RawQuery = "" }
-		cU := strings.Replace(u.String(), "grameenphonedrm", "sonygdrm", -1)
-		if isL == "true" { cU = strings.Replace(cU, "std_mdh-800300010", "master", -1) }
-		j = strings.Replace(j, `"`+m[1]+`"`, `"`+cU+`"`, 1)
-	}
-	w.Header().Set("Content-Type", "application/json"); w.Write([]byte(j))
+// WatchListResponse represents the root JSON payload
+type WatchListResponse struct {
+	Name     string    `json:"name"`
+	Version  string    `json:"version"`
+	Token    string    `json:"token"`
+	Buffer   int       `json:"buffer"`
+	Channels []Channel `json:"channels"`
 }
 
-func liveM3uH(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Access-Control-Allow-Origin", "*"); if r.Method == "OPTIONS" { return }
-	rsp, err := resty.New().R().SetHeader("User-Agent", "Mozilla/5.0").Get("https://apiv3.sonyliv.com/AGL/4.9/A/ENG/MWEB/BD/FL/PAGE/17378")
-	if err != nil { return }
-	var d map[string]interface{}; json.Unmarshal(rsp.Bytes(), &d)
-	ro, ok := d["resultObj"].(map[string]interface{}); if !ok { return }
-	
-	items, m3u, seen := extItm(ro), "#EXTM3U\n", make(map[string]bool)
-	var wg sync.WaitGroup; var mu sync.Mutex
-	
-	for _, i := range items {
-		meta, ok := i["metadata"].(map[string]interface{}); if !ok { continue }
-		
-		// Fix: Safely check boolean to prevent panic
-		isLive, okL := meta["isLive"].(bool); if !okL || !isLive { continue }
-		
-		cID := fmt.Sprintf("%.0f", meta["contentId"].(float64))
-		if seen[cID] { continue } 
-		seen[cID] = true
-		
-		mTitle, _ := meta["title"].(string); epTitle, _ := meta["episodeTitle"].(string)
-		epTitle = regexp.MustCompile(`(?i)\s*-\s*\d{1,2}\s+[a-z]{3}\s+\d{4}\s*$`).ReplaceAllString(epTitle, "")
-		fT := mTitle; if epTitle != "" && epTitle != mTitle { fT = epTitle + " - " + mTitle } else if epTitle != "" { fT = epTitle }
-		fT = strings.ReplaceAll(fT, ",", " -"); lg, apID := "", ""
-		
-		if emf, ok := meta["emfAttributes"].(map[string]interface{}); ok {
-			if l, k := emf["landscape_thumb"].(string); k { lg = l } else if s, k := emf["square_thumb"].(string); k { lg = s }
-			if a, k := emf["auto_play_id"].(float64); k { apID = fmt.Sprintf("%.0f", a) }
-		}
-		
-		wg.Add(1)
-		go func(id, ap, t, l string) {
-			defer wg.Done()
-			fC := func(i string) string {
-				if i == "" { return "" }
-				r, e := resty.New().R().SetHeader("User-Agent", "Mozilla/5.0").Get("https://playcipher.bioscopelive.com/v1/manifest?providers_content_id=" + i + "&provider=sonyliv")
-				if e == nil { var pd map[string]interface{}; json.Unmarshal(r.Bytes(), &pd); if u, ok := pd["url"].(string); ok { return u } }
-				return ""
-			}
-			rU := fC(id); if rU == "" { rU = fC(ap) }
-			if rU != "" {
-				u, _ := url.Parse(strings.ReplaceAll(rU, `\u0026`, "&"))
-				if h := u.Query().Get("hdnea"); h != "" { u.RawQuery = "hdnea=" + h } else { u.RawQuery = "" }
-				cU := strings.Replace(strings.Replace(u.String(), "grameenphonedrm", "sonygdrm", -1), "std_mdh-800300010", "master", -1)
-				mu.Lock(); m3u += fmt.Sprintf("#EXTINF:-1 tvg-logo=\"%s\" group-title=\"Live Sports\",%s\n%s\n", l, t, cU); mu.Unlock()
-			}
-		}(cID, apID, fT, lg)
+// PlaylistCache handles thread-safe 1-hour caching
+type PlaylistCache struct {
+	mu        sync.RWMutex
+	content   string
+	expiresAt time.Time
+}
+
+var (
+	cache      = &PlaylistCache{}
+	httpClient *resty.Client
+)
+
+func init() {
+	httpClient = resty.New().
+		SetTimeout(10*time.Second).
+		SetRetryCount(2).
+		SetRetryWaitTime(500*time.Millisecond).
+		SetHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+}
+
+// fetchAndBuildPlaylist fetches live JSON via Resty and formats it into M3U
+func fetchAndBuildPlaylist() (string, error) {
+	var data WatchListResponse
+
+	resp, err := httpClient.R().
+		SetResult(&data).
+		Get(sourceURL)
+
+	if err != nil {
+		return "", fmt.Errorf("request failed: %w", err)
 	}
-	wg.Wait(); w.Header().Set("Content-Type", "application/vnd.apple.mpegurl"); w.Write([]byte(m3u))
+	if resp.IsError() {
+		return "", fmt.Errorf("upstream returned status %d", resp.StatusCode())
+	}
+	if data.Token == "" {
+		return "", fmt.Errorf("empty token received from source")
+	}
+
+	var sb strings.Builder
+	sb.WriteString("#EXTM3U\n")
+
+	for _, ch := range data.Channels {
+		// Skip offline channels if needed, or keep all online ones
+		if !ch.Online {
+			continue
+		}
+
+		// Clean channel name and group to prevent M3U formatting issues
+		name := strings.TrimSpace(ch.Name)
+		group := strings.TrimSpace(ch.Group)
+		if group == "" {
+			group = "Live TV"
+		}
+
+		// Write EXTINF metadata line
+		sb.WriteString(fmt.Sprintf("#EXTINF:-1 tvg-id=\"%s\" tvg-logo=\"%s\" group-title=\"%s\",%s\n",
+			ch.ID, ch.Logo, group, name))
+
+		// Construct stream URL using dynamic channel ID and token
+		streamURL := fmt.Sprintf("%s/%s/web.m3u8?device=%s&token=%s\n",
+			streamBase, ch.ID, deviceParam, data.Token)
+		sb.WriteString(streamURL)
+	}
+
+	return sb.String(), nil
+}
+
+// getPlaylist returns cached M3U if valid, otherwise refreshes it
+func getPlaylist() (string, bool, error) {
+	// Fast path: check read lock for valid cache
+	cache.mu.RLock()
+	if cache.content != "" && time.Now().Before(cache.expiresAt) {
+		content := cache.content
+		cache.mu.RUnlock()
+		return content, true, nil
+	}
+	cache.mu.RUnlock()
+
+	// Slow path: acquire write lock to refresh cache
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+
+	// Double-check in case another concurrent request already refreshed it
+	if cache.content != "" && time.Now().Before(cache.expiresAt) {
+		return cache.content, true, nil
+	}
+
+	log.Println("[INFO] Cache expired or empty. Fetching fresh playlist from upstream...")
+	playlist, err := fetchAndBuildPlaylist()
+	if err != nil {
+		// Fallback to stale cache if upstream temporarily fails
+		if cache.content != "" {
+			log.Printf("[WARN] Upstream fetch failed (%v), serving stale cache.", err)
+			return cache.content, true, nil
+		}
+		return "", false, err
+	}
+
+	cache.content = playlist
+	cache.expiresAt = time.Now().Add(cacheTTL)
+	log.Printf("[INFO] Playlist updated and cached until %s", cache.expiresAt.Format(time.RFC3339))
+
+	return playlist, false, nil
+}
+
+func playlistHandler(w http.ResponseWriter, r *http.Request) {
+	playlist, fromCache, err := getPlaylist()
+	if err != nil {
+		log.Printf("[ERROR] Failed to generate playlist: %v", err)
+		http.Error(w, "Failed to generate playlist", http.StatusBadGateway)
+		return
+	}
+
+	w.Header().Set("Content-Type", "audio/x-mpegurl; charset=utf-8")
+	w.Header().Set("Content-Disposition", "inline; filename=\"channels.m3u\"")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+
+	if fromCache {
+		w.Header().Set("X-Cache", "HIT")
+	} else {
+		w.Header().Set("X-Cache", "MISS")
+	}
+
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(playlist))
+}
+
+func healthHandler(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("OK"))
 }
 
 func main() {
-	p := os.Getenv("PORT"); if p == "" { p = "8080" }
-	http.HandleFunc("/api/play", playH); http.HandleFunc("/live.m3u", liveM3uH)
-	http.ListenAndServe(":"+p, nil)
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/channels.m3u", playlistHandler)
+	mux.HandleFunc("/health", healthHandler)
+
+	server := &http.Server{
+		Addr:         ":" + port,
+		Handler:      mux,
+		ReadTimeout:  10 * time.Second,
+		WriteTimeout: 15 * time.Second,
+	}
+
+	log.Printf("[INFO] Server starting on port %s...", port)
+	if err := server.ListenAndServe(); err != nil {
+		log.Fatalf("[FATAL] Server crashed: %v", err)
+	}
 }
