@@ -1,4 +1,5 @@
-module sonyliv-api
+module m3u-playlist-server
+
 go 1.21
 
-require resty.dev/v3 v3.0.0-rc.4
+require github.com/go-resty/resty/v2 v2.15.3
