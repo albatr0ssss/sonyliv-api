@@ -16,7 +16,7 @@ const (
 	sourceURL   = "http://103.151.60.162:2122/watch/list"
 	streamBase  = "http://103.151.60.162:2122/play"
 	deviceParam = "web-8y3u6q2c"
-	cacheTTL    = 1 * time.Hour
+	cacheTTL    = 60 * time.Second
 )
 
 // Channel represents each channel object in the source JSON
@@ -37,7 +37,7 @@ type WatchListResponse struct {
 	Channels []Channel `json:"channels"`
 }
 
-// PlaylistCache handles thread-safe 1-hour caching
+// PlaylistCache handles thread-safe 60-second caching
 type PlaylistCache struct {
 	mu        sync.RWMutex
 	content   string
@@ -79,23 +79,19 @@ func fetchAndBuildPlaylist() (string, error) {
 	sb.WriteString("#EXTM3U\n")
 
 	for _, ch := range data.Channels {
-		// Skip offline channels if needed, or keep all online ones
 		if !ch.Online {
 			continue
 		}
 
-		// Clean channel name and group to prevent M3U formatting issues
 		name := strings.TrimSpace(ch.Name)
 		group := strings.TrimSpace(ch.Group)
 		if group == "" {
 			group = "Live TV"
 		}
 
-		// Write EXTINF metadata line
 		sb.WriteString(fmt.Sprintf("#EXTINF:-1 tvg-id=\"%s\" tvg-logo=\"%s\" group-title=\"%s\",%s\n",
 			ch.ID, ch.Logo, group, name))
 
-		// Construct stream URL using dynamic channel ID and token
 		streamURL := fmt.Sprintf("%s/%s/web.m3u8?device=%s&token=%s\n",
 			streamBase, ch.ID, deviceParam, data.Token)
 		sb.WriteString(streamURL)
@@ -106,7 +102,6 @@ func fetchAndBuildPlaylist() (string, error) {
 
 // getPlaylist returns cached M3U if valid, otherwise refreshes it
 func getPlaylist() (string, bool, error) {
-	// Fast path: check read lock for valid cache
 	cache.mu.RLock()
 	if cache.content != "" && time.Now().Before(cache.expiresAt) {
 		content := cache.content
@@ -115,19 +110,16 @@ func getPlaylist() (string, bool, error) {
 	}
 	cache.mu.RUnlock()
 
-	// Slow path: acquire write lock to refresh cache
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 
-	// Double-check in case another concurrent request already refreshed it
 	if cache.content != "" && time.Now().Before(cache.expiresAt) {
 		return cache.content, true, nil
 	}
 
-	log.Println("[INFO] Cache expired or empty. Fetching fresh playlist from upstream...")
+	log.Println("[INFO] Cache expired or empty. Fetching fresh token and playlist...")
 	playlist, err := fetchAndBuildPlaylist()
 	if err != nil {
-		// Fallback to stale cache if upstream temporarily fails
 		if cache.content != "" {
 			log.Printf("[WARN] Upstream fetch failed (%v), serving stale cache.", err)
 			return cache.content, true, nil
@@ -137,7 +129,7 @@ func getPlaylist() (string, bool, error) {
 
 	cache.content = playlist
 	cache.expiresAt = time.Now().Add(cacheTTL)
-	log.Printf("[INFO] Playlist updated and cached until %s", cache.expiresAt.Format(time.RFC3339))
+	log.Printf("[INFO] Playlist updated and cached for 60s until %s", cache.expiresAt.Format(time.RFC3339))
 
 	return playlist, false, nil
 }
